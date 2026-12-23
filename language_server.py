@@ -11,6 +11,13 @@ Enabled by `[language_server] enabled = true` in hol-mcp.toml or by the
 --enable-language-server flag. hol-language-server comes from the
 `language-server` extra (Python 3.12+). It is imported only when the tool is
 enabled, so the server runs without it.
+
+The workspace (the project indexed besides HOL Light) is, in this order:
+--language-server-workspace; workspace in [language_server]; the directory
+passed as definition_source's workspace argument; else the first directory
+among the MCP client's roots (Claude Code gives the directory it runs in),
+read when the client first lists or calls tools and again when it reports
+that its roots changed. Without any, only HOL Light is indexed.
 """
 
 import asyncio
@@ -18,8 +25,11 @@ import json
 import logging
 import os
 import threading
+import urllib.parse
 from typing import Annotated
 
+from mcp import types
+from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -27,9 +37,18 @@ import hol_locate
 
 logger = logging.getLogger(__name__)
 
-# How long a call waits for the startup index before it reports that
-# indexing is still running.
+# How long a call waits for the index before it reports that indexing is
+# still running.
 WAIT_SECONDS = 20.0
+
+# How long to wait for the client's answer to roots/list.
+ROOTS_TIMEOUT_SECONDS = 10.0
+
+# Where the workspace came from, as hol_status reports it.
+FROM_FLAG = "--language-server-workspace"
+FROM_CONFIG = "hol-mcp.toml"
+FROM_ARGUMENT = "definition_source argument"
+FROM_ROOTS = "client roots"
 
 INSTALL_HINT = (
     "definition_source needs the language-server extra, which needs Python 3.12+: "
@@ -37,8 +56,10 @@ INSTALL_HINT = (
 )
 
 NO_WORKSPACE_HINT = (
-    "No workspace is set, so only the HOL Light sources are indexed. Set one with "
-    "--language-server-workspace /path/to/project or workspace under [language_server]."
+    "No workspace is set, so only the HOL Light sources are indexed. Pass the project "
+    "directory as definition_source's workspace argument, or set "
+    "--language-server-workspace /path/to/project or workspace under [language_server]. "
+    "(An MCP client that gives roots, such as Claude Code, sets it by itself.)"
 )
 
 
@@ -76,9 +97,12 @@ def language_server_config(config, config_path, enable_flag=False, workspace_fla
     if not isinstance(index_workspace, bool):
         raise ValueError("language_server.index_workspace must be true or false")
     workspace = section.get("workspace")
+    workspace_source = None
     if workspace_flag:
         workspace = os.path.expanduser(workspace_flag)
+        workspace_source = FROM_FLAG
     elif workspace is not None:
+        workspace_source = FROM_CONFIG
         if not isinstance(workspace, str) or not workspace:
             raise ValueError("language_server.workspace must be a non-empty string")
         workspace = os.path.expanduser(workspace)
@@ -86,6 +110,7 @@ def language_server_config(config, config_path, enable_flag=False, workspace_fla
             workspace = os.path.join(os.path.dirname(config_path), workspace)
     return {
         "workspace": os.path.abspath(workspace) if workspace else None,
+        "workspace_source": workspace_source,
         # None: hol-language-server's defaults.
         "root_paths": _string_list(section, "root_paths"),
         # None: $HOLLIGHT_LOAD_PATH, as HOL Light reads it.
@@ -97,16 +122,16 @@ def language_server_config(config, config_path, enable_flag=False, workspace_fla
     }
 
 
-class LanguageServer:
-    """The index, built in a background thread so the server starts at once.
-    A call made during indexing waits up to WAIT_SECONDS for it.
+class _Index:
+    """The index of HOL Light and one workspace (or none), built in a
+    background thread so the server starts at once.
 
     A problem that stops the index (no hol-language-server, no HOL Light
     directory, a bad workspace or setting) does not stop the MCP server: the
     tool and hol_status report it."""
 
-    def __init__(self, hol_dir, ls_config, hol_dir_error=None):
-        self.workspace = ls_config["workspace"]
+    def __init__(self, hol_dir, ls_config, workspace, hol_dir_error=None):
+        self.workspace = workspace
         self.settings = None
         self.service = None
         self._lock = threading.Lock()
@@ -158,8 +183,8 @@ class LanguageServer:
         self._error = message
         self._ready.set()
 
-    def start_indexing(self):
-        if self._ready.is_set():
+    def start(self):
+        if self._ready.is_set() or self._thread is not None:
             return
         self._thread = threading.Thread(target=self._index, daemon=True)
         self._thread.start()
@@ -180,18 +205,15 @@ class LanguageServer:
         finally:
             self._ready.set()
 
-    def status(self):
-        return {
-            "workspace": self.workspace,
-            "indexing": not self._ready.is_set(),
-            "error": self._error,
-        }
+    def indexing(self):
+        return not self._ready.is_set()
+
+    def error(self):
+        return self._error
 
     def definition_source(self, name, file=None, max_chars=None):
         if not self._ready.wait(WAIT_SECONDS):
-            raise RuntimeError(
-                "The language server is still indexing the workspace. Try again shortly; "
-                "hol_status shows language_server.indexing = false when it is done.")
+            raise RuntimeError(STILL_INDEXING)
         if self._error:
             raise RuntimeError(f"Language server unavailable: {self._error}")
         with self._lock:
@@ -296,6 +318,163 @@ class LanguageServer:
         return json.dumps(result, indent=1, ensure_ascii=False)
 
 
+STILL_INDEXING = (
+    "The language server is still indexing the workspace. Try again shortly; "
+    "hol_status shows language_server.indexing = false when it is done.")
+
+
+def _root_paths(roots):
+    """The local directories among MCP roots (file:// URIs), in order."""
+    paths = []
+    for root in roots:
+        uri = urllib.parse.urlparse(str(root.uri))
+        if uri.scheme != "file" or uri.netloc not in ("", "localhost"):
+            continue
+        path = urllib.parse.unquote(uri.path)
+        if os.path.isdir(path):
+            paths.append(os.path.abspath(path))
+    return paths
+
+
+class LanguageServer:
+    """Chooses the workspace and keeps the index of it (an _Index).
+
+    A workspace from the flag or hol-mcp.toml is indexed from startup.
+    Without one, indexing waits for the MCP client: its roots are asked for
+    when it first lists or calls tools, which a client does right after it
+    connects, and the first root that is a local directory becomes the
+    workspace. A client without roots, or a tool call made without a client
+    (as in tests), gives no workspace. A call made while the workspace is
+    being decided or indexed waits up to WAIT_SECONDS.
+    """
+
+    def __init__(self, hol_dir, ls_config, hol_dir_error=None):
+        self._hol_dir = hol_dir
+        self._hol_dir_error = hol_dir_error
+        self._config = ls_config
+        self._state_lock = threading.Lock()
+        self._decided = threading.Event()
+        self._index = None
+        self.workspace = ls_config["workspace"]
+        self.workspace_source = ls_config.get("workspace_source")
+        if self.workspace is not None and self.workspace_source is None:
+            self.workspace_source = FROM_CONFIG
+        # The client's roots, as local directories; None until known.
+        self.client_roots = None
+        self._session = None
+        self._tasks = set()
+
+    # --- choosing the workspace ---
+
+    def start_indexing(self):
+        """Index a workspace from the flag or hol-mcp.toml now. Without one,
+        indexing starts when the client's roots are known."""
+        if self.workspace_source is not None:
+            self._use(self.workspace, self.workspace_source)
+
+    def _use(self, workspace, source):
+        """Make workspace (None: none) the indexed one, unless it already is."""
+        with self._state_lock:
+            if (self._index is not None and self._index.workspace == workspace
+                    and self._decided.is_set()):
+                self.workspace_source = source
+                return
+            index = _Index(self._hol_dir, self._config, workspace, self._hol_dir_error)
+            index.start()
+            self._index = index
+            self.workspace = workspace
+            self.workspace_source = source
+            self._decided.set()
+        logger.info("Language server workspace: %s (%s)", workspace, source)
+
+    def _explicit(self):
+        return self.workspace_source in (FROM_FLAG, FROM_CONFIG, FROM_ARGUMENT)
+
+    def use_client_roots(self, paths):
+        """The client's roots are paths (None: it has none, or did not
+        answer). The first becomes the workspace, unless one was set
+        explicitly."""
+        self.client_roots = paths
+        if self._explicit():
+            return
+        if paths:
+            self._use(paths[0], FROM_ROOTS)
+        else:
+            self._use(None, None)
+
+    def use_argument(self, workspace):
+        """The workspace argument of definition_source."""
+        workspace = os.path.abspath(os.path.expanduser(workspace))
+        if not os.path.isdir(workspace):
+            raise ValueError(f"The workspace {workspace} is not a directory")
+        if self.workspace_source in (FROM_FLAG, FROM_CONFIG):
+            if workspace != self.workspace:
+                raise ValueError(
+                    f"The workspace is {self.workspace}, set by {self.workspace_source}; "
+                    "it cannot be changed by the workspace argument.")
+            return
+        self._use(workspace, FROM_ARGUMENT)
+
+    async def read_client_roots(self, session):
+        """Ask the client for its roots and use them."""
+        params = session.client_params
+        capabilities = params.capabilities if params is not None else None
+        if capabilities is None or capabilities.roots is None:
+            self.use_client_roots(None)
+            return
+        try:
+            with_timeout = asyncio.wait_for(session.list_roots(), ROOTS_TIMEOUT_SECONDS)
+            result = await with_timeout
+        except Exception as exc:
+            logger.warning("Could not read the client's roots: %s", exc)
+            self.use_client_roots(None)
+            return
+        self.use_client_roots(_root_paths(result.roots))
+
+    def _spawn(self, coroutine):
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def on_request(self, session):
+        """A request from session arrived. The first one starts reading the
+        client's roots, in the background: the client may answer roots/list
+        only after it has the response to this request."""
+        if self._session is session:
+            return
+        self._session = session
+        if not self._explicit():
+            self._spawn(self.read_client_roots(session))
+
+    def on_roots_changed(self):
+        if self._session is not None:
+            self._spawn(self.read_client_roots(self._session))
+
+    def no_client(self):
+        """A tool call made without an MCP session: there are no roots."""
+        if not self._decided.is_set() and self._session is None:
+            self.use_client_roots(None)
+
+    # --- status and lookups ---
+
+    def status(self):
+        index = self._index
+        return {
+            "workspace": self.workspace,
+            "workspace_source": self.workspace_source,
+            "client_roots": self.client_roots,
+            "indexing": index is None or index.indexing(),
+            "error": index.error() if index is not None else None,
+        }
+
+    def definition_source(self, name, file=None, max_chars=None, workspace=None):
+        if workspace is not None:
+            self.use_argument(workspace)
+        if not self._decided.wait(WAIT_SECONDS):
+            raise RuntimeError(STILL_INDEXING)
+        return self._index.definition_source(name, file, max_chars)
+
+
 DESCRIPTION = " ".join([
     "Static lookup, without running HOL Light: where a tactic, conversion, rule or other OCaml value "
     "(or a theorem or constant definition) is defined, and its source code.",
@@ -310,11 +489,33 @@ DESCRIPTION = " ".join([
     "found; definitions from them are missing from the result.",
     "Results are parsed, not type-checked: whether a statement or proof runs must be checked with "
     "the HOL Light tools.",
+    "The workspace (the project indexed besides HOL Light) normally comes from the configuration "
+    "or the MCP client's roots; hol_status shows it under language_server. Pass workspace only "
+    "when it is missing or is not the project you work in.",
 ])
 
 
 def register(mcp, language_server):
-    """Add the definition_source tool to the FastMCP server."""
+    """Add the definition_source tool to the FastMCP server, and let the
+    language server see the client's requests and roots notifications."""
+    server = mcp._mcp_server
+
+    def hook(request_type):
+        handler = server.request_handlers[request_type]
+
+        async def with_session(request):
+            language_server.on_request(server.request_context.session)
+            return await handler(request)
+
+        server.request_handlers[request_type] = with_session
+
+    hook(types.ListToolsRequest)
+    hook(types.CallToolRequest)
+
+    async def roots_changed(notification):
+        language_server.on_roots_changed()
+
+    server.notification_handlers[types.RootsListChangedNotification] = roots_changed
 
     @mcp.tool(
         name="definition_source",
@@ -332,8 +533,20 @@ def register(mcp, language_server):
                                                 "statement (longer ones are cut and marked truncated). "
                                                 "Default: no limit",
                                                 ge=1)] = None,
+        workspace: Annotated[str | None, Field(description="Absolute path of the project "
+                                                "directory to index besides HOL Light, if "
+                                                "hol_status shows none or another one. Changing "
+                                                "it starts a new index (about half a minute for "
+                                                "a large project). Default: the configured "
+                                                "workspace or the client's root")] = None,
+        ctx: Context = None,
     ) -> str:
+        try:
+            ctx.request_context
+        except (AttributeError, ValueError):
+            language_server.no_client()
         # In a thread: indexing may still be running, and HOL tools keep the event loop.
-        return await asyncio.to_thread(language_server.definition_source, name, file, max_chars)
+        return await asyncio.to_thread(
+            language_server.definition_source, name, file, max_chars, workspace)
 
     return definition_source

@@ -10,10 +10,14 @@ import asyncio
 import importlib.util
 import json
 import os
+import pathlib
 import sys
+import time
 
 import pytest
+from mcp import types
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
 
 import language_server
 
@@ -139,6 +143,17 @@ def test_workspace_relative_to_config_file(tmp_path):
     assert cfg["workspace"] == str(tmp_path / "proj")
 
 
+def test_workspace_source(tmp_path):
+    cfg = language_server.language_server_config(
+        {"language_server": {"enabled": True, "workspace": str(tmp_path)}}, None)
+    assert cfg["workspace_source"] == "hol-mcp.toml"
+    cfg = language_server.language_server_config(
+        {"language_server": {"enabled": True}}, None, workspace_flag=str(tmp_path))
+    assert cfg["workspace_source"] == "--language-server-workspace"
+    cfg = language_server.language_server_config({"language_server": {"enabled": True}}, None)
+    assert cfg["workspace"] is None and cfg["workspace_source"] is None
+
+
 def test_workspace_flag_beats_config(tmp_path):
     config_path = str(tmp_path / "hol-mcp.toml")
     cfg = language_server.language_server_config(
@@ -179,7 +194,8 @@ def test_missing_extra_is_reported(monkeypatch, tmp_path):
     server, ls = start(str(tmp_path), ls_config(str(tmp_path)))
     with pytest.raises(Exception, match="uv sync --extra language-server"):
         call(server, name="X")
-    assert ls.status() == {"workspace": str(tmp_path), "indexing": False,
+    assert ls.status() == {"workspace": str(tmp_path), "workspace_source": "hol-mcp.toml",
+                           "client_roots": None, "indexing": False,
                            "error": language_server.INSTALL_HINT}
 
 
@@ -374,3 +390,134 @@ def test_a_removed_file_is_left_out(hol, tmp_path):
     (tmp_path / "a.ml").unlink()
     [entry] = call(server, name="R_TAC")["definitions"]
     assert entry["file"] == os.path.join(workspace, "b.ml")
+
+
+# --- workspace from the client's roots ---
+
+def roots_of(*paths):
+    return types.ListRootsResult(
+        roots=[types.Root(uri=pathlib.Path(p).as_uri()) for p in paths])
+
+
+def with_client(server, body, roots=None):
+    """Connect an in-memory MCP client to server and run body(client). With
+    roots (a mutable list of paths), the client has the roots capability and
+    answers roots/list with them."""
+    async def list_roots(context):
+        return roots_of(*roots)
+
+    async def main():
+        async with create_connected_server_and_client_session(
+                server, list_roots_callback=list_roots if roots is not None else None) as client:
+            return await body(client)
+
+    return asyncio.run(main())
+
+
+async def lookup(client, **args):
+    result = await client.call_tool("definition_source", args)
+    text = result.content[0].text
+    if result.isError:
+        raise RuntimeError(text)
+    return json.loads(text)
+
+
+def wait_decided(ls, workspace):
+    for _ in range(200):
+        if ls.status()["workspace"] == workspace and not ls.status()["indexing"]:
+            return
+        time.sleep(0.05)
+    raise AssertionError(ls.status())
+
+
+@needs_extra
+def test_workspace_from_client_roots(hol, project, tmp_path):
+    server, ls = start(hol, ls_config(None))
+    assert ls.status()["indexing"] is True  # waits for the client
+
+    async def body(client):
+        await client.list_tools()
+        [helper] = (await lookup(client, name="HELPER_TAC"))["definitions"]
+        return helper
+
+    helper = with_client(server, body, roots=[project, str(tmp_path / "not-a-dir")])
+    assert helper["file"] == os.path.join(project, "tactics.ml")
+    assert ls.status()["workspace"] == project
+    assert ls.status()["workspace_source"] == "client roots"
+    assert ls.status()["client_roots"] == [project]
+
+
+@needs_extra
+def test_roots_change_reindexes(hol, project, tree):
+    server, ls = start(hol, ls_config(None))
+    roots = [project]
+
+    async def body(client):
+        await client.list_tools()
+        await lookup(client, name="HELPER_TAC")
+        roots[:] = [tree["extra"]]
+        await client.send_roots_list_changed()
+        await asyncio.to_thread(wait_decided, ls, tree["extra"])
+        [extra] = (await lookup(client, name="EXTRA_TAC"))["definitions"]
+        with pytest.raises(RuntimeError, match="No definition of HELPER_TAC"):
+            await lookup(client, name="HELPER_TAC")
+        return extra
+
+    extra = with_client(server, body, roots=roots)
+    assert extra["file"] == os.path.join(tree["extra"], "extra.ml")
+
+
+@needs_extra
+def test_client_without_roots_gives_no_workspace(hol):
+    server, ls = start(hol, ls_config(None))
+
+    async def body(client):
+        await client.list_tools()
+        return await lookup(client, name="ADD_SYM")
+
+    with_client(server, body)
+    assert ls.status()["workspace"] is None
+    assert ls.status()["client_roots"] is None
+
+
+@needs_extra
+def test_configured_workspace_beats_roots(hol, project, tree):
+    server, ls = start(hol, ls_config(project))
+
+    async def body(client):
+        await client.list_tools()
+        await lookup(client, name="HELPER_TAC")
+        await client.send_roots_list_changed()
+        return await lookup(client, name="HELPER_TAC")
+
+    with_client(server, body, roots=[tree["extra"]])
+    assert ls.status()["workspace"] == project
+    assert ls.status()["workspace_source"] == "hol-mcp.toml"
+
+
+@needs_extra
+def test_workspace_argument(hol, project, tree):
+    server, ls = start(hol, ls_config(None))
+    [helper] = call(server, name="HELPER_TAC", workspace=project)["definitions"]
+    assert helper["file"] == os.path.join(project, "tactics.ml")
+    assert ls.status()["workspace_source"] == "definition_source argument"
+    # The argument also wins over roots that arrive later.
+    ls.use_client_roots([tree["extra"]])
+    assert ls.status()["workspace"] == project
+    with pytest.raises(Exception, match="not a directory"):
+        call(server, name="HELPER_TAC", workspace=os.path.join(project, "nope"))
+
+
+@needs_extra
+def test_workspace_argument_cannot_override_the_configuration(hol, project, tree):
+    server, _ = start(hol, ls_config(project))
+    with pytest.raises(Exception, match="cannot be changed by the workspace argument"):
+        call(server, name="HELPER_TAC", workspace=tree["extra"])
+    call(server, name="HELPER_TAC", workspace=project)
+
+
+def test_root_paths_keep_local_directories(tmp_path):
+    roots = [types.Root(uri=tmp_path.as_uri()),
+             types.Root(uri="file://elsewhere/x"),
+             types.Root(uri=(tmp_path / "missing").as_uri())]
+    assert language_server._root_paths(roots) == [str(tmp_path)]

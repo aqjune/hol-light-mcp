@@ -47,8 +47,10 @@ max_output_chars = 4000
 [language_server]
 enabled = false
 # Project root, searched for .ml/.hl files and used for {workspace} below.
-# Relative paths are resolved against this file. Default: none, and then only
-# HOL Light itself is indexed.
+# Relative paths are resolved against this file. Default: none, and then the
+# workspace is the first of the MCP client's roots (Claude Code gives the
+# directory it runs in), or the workspace argument of definition_source; with
+# neither, only HOL Light itself is indexed.
 # Overridden by --language-server-workspace (relative to the current directory).
 # workspace = "/path/to/s2n-bignum"
 # Where `needs "..."` paths are searched, in order. `.` is the loading file's

@@ -136,18 +136,18 @@ def ocaml_string(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def write_loaded_files_code(path, qualified=True):
+def write_loaded_files_code(path):
     """OCaml expression writing HOL Light's loaded_files to path, one
     "<hex MD5> <base name>" line per file. It only reads loaded_files.
 
-    loaded_files is Hol_loader.loaded_files in HOL Light since August 2024
-    (hol_loader.ml) and a toplevel value of hol.ml before."""
-    loaded_files = "Hol_loader.loaded_files" if qualified else "loaded_files"
+    The unqualified name works on every HOL Light: since August 2024
+    loaded_files is defined in hol_loader.ml, which hol.ml includes, and
+    before it was defined in hol.ml itself."""
     return (
         f"(let oc = open_out {ocaml_string(path)} in "
         "List.iter (fun (name, digest) -> "
         "output_string oc (Digest.to_hex digest ^ \" \" ^ name ^ \"\\n\")) "
-        f"!{loaded_files}; close_out oc)"
+        "!loaded_files; close_out oc)"
     )
 
 
@@ -236,17 +236,14 @@ def main():
         print("  done.", flush=True)
 
     # Record what the checkpoint is built from, for the manifest. A type
-    # error (Hol_loader unbound in an older HOL Light) is reported by the
-    # toplevel without an exception, so the file is simply not written; then
-    # try the older name.
+    # error is reported by the toplevel without an exception, so check that
+    # the file was written.
     record_dir = tempfile.mkdtemp(prefix="hol-mcp-ckpt-")
     loaded_list = os.path.join(record_dir, "loaded_files")
-    for qualified in (True, False):
-        send_and_wait(p, write_loaded_files_code(loaded_list, qualified),
-                      "HOL Light died while listing its loaded files")
-        if os.path.isfile(loaded_list):
-            break
+    send_and_wait(p, write_loaded_files_code(loaded_list),
+                  "HOL Light died while listing its loaded files")
     if not os.path.isfile(loaded_list):
+        shutil.rmtree(record_dir, ignore_errors=True)
         fatal("Could not read HOL Light's loaded_files")
     loaded = read_loaded_files(loaded_list)
     shutil.rmtree(record_dir, ignore_errors=True)

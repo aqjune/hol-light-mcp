@@ -882,6 +882,21 @@ def _run_restart_command(command, stage):
         )
 
 
+def _recipe_for(checkpoint, recipes):
+    """The recipe of checkpoint in recipes (a checkpoint_recipes table), or
+    None if it has none.
+
+    "base" is canonically vanilla HOL Light, so without an explicit recipe it
+    has the empty one (no include directories, no loads). Any other
+    checkpoint must define one; we never rebuild a custom checkpoint as bare
+    HOL and silently swap it in.
+    """
+    recipe = recipes.get(checkpoint)
+    if recipe is None and checkpoint == "base":
+        recipe = {"include_dirs": [], "loads": []}
+    return recipe
+
+
 def _build_checkpoint(checkpoint, recipe):
     stage_dir = tempfile.mkdtemp(
         prefix=f".hol-{checkpoint}.ckpt.", dir=_require_hol_dir()
@@ -989,20 +1004,13 @@ def _hol_restart_sync(checkpoint, rebuild_hol_and_checkpoint, progress):
                     "recording_dir cannot be changed by hol_restart; "
                     "the existing HOL process and recording were preserved"
                 )
-            recipe = new_config["checkpoint_recipes"].get(selected)
+            recipe = _recipe_for(selected, new_config["checkpoint_recipes"])
             if rebuild_hol_and_checkpoint and recipe is None:
-                if selected == "base":
-                    # "base" is canonically vanilla HOL Light, so it can be
-                    # rebuilt without an explicit recipe. Any other checkpoint
-                    # must define one; we never rebuild a custom checkpoint as
-                    # bare HOL and silently swap it in.
-                    recipe = {"include_dirs": [], "loads": []}
-                else:
-                    raise ValueError(
-                        "rebuild_hol_and_checkpoint=True requires "
-                        f"checkpoint_recipes.{selected} (only the \"base\" "
-                        "checkpoint can be rebuilt without an explicit recipe)"
-                    )
+                raise ValueError(
+                    "rebuild_hol_and_checkpoint=True requires "
+                    f"checkpoint_recipes.{selected} (only the \"base\" "
+                    "checkpoint can be rebuilt without an explicit recipe)"
+                )
             if rebuild_hol_and_checkpoint:
                 missing = [
                     path for path in recipe["include_dirs"]
@@ -1208,11 +1216,7 @@ def _checkpoint_staleness():
         _checkpoint_fingerprint is not None
         and _fingerprint_checkpoint(CHECKPOINT_NAME) != _checkpoint_fingerprint
     )
-    recipe = _runtime_config["checkpoint_recipes"].get(CHECKPOINT_NAME)
-    if recipe is None and CHECKPOINT_NAME == "base":
-        # The base checkpoint can be rebuilt without a recipe (see
-        # _hol_restart_sync); it has no include directories and loads.
-        recipe = {"include_dirs": [], "loads": []}
+    recipe = _recipe_for(CHECKPOINT_NAME, _runtime_config["checkpoint_recipes"])
     stale, reasons = checkpoint_manifest.staleness(
         _checkpoint_dir(CHECKPOINT_NAME), _checkpoint_files(CHECKPOINT_NAME),
         HOL_DIR, recipe,

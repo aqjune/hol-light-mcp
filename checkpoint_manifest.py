@@ -15,6 +15,12 @@ x86/proofs/base.ml both appear as base.ml. resolve_loaded_files finds the
 path of each one by looking, under the HOL Light directory and the include
 directories, for a file with that base name and that MD5.
 
+This resolution is a heuristic. When several files have the same base name
+and the same contents, it takes the shallowest one, which need not be the
+one HOL Light loaded; a later edit to the file that was loaded is then
+missed. It can be replaced once HOL Light's loader records the full path of
+each loaded file; then the lookup is needed only for older HOL Light.
+
 A checkpoint is stale when a recorded file no longer has its MD5 (or is gone),
 or when the recipe it was built with differs from the configured one. Files
 are always hashed; modification times are not used.
@@ -59,6 +65,14 @@ def md5_file(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _try_md5(path):
+    """The MD5 of path, or None if it cannot be read."""
+    try:
+        return md5_file(path)
+    except OSError:
+        return None
 
 
 def build_product_paths(hol_dir):
@@ -108,10 +122,7 @@ def resolve_loaded_files(loaded, search_dirs):
         found = None
         for _, _, path in sorted(candidates.get(name, [])):
             if path not in hashes:
-                try:
-                    hashes[path] = md5_file(path)
-                except OSError:
-                    hashes[path] = None
+                hashes[path] = _try_md5(path)
             if hashes[path] == md5:
                 found = path
                 break
@@ -121,9 +132,13 @@ def resolve_loaded_files(loaded, search_dirs):
 
 def build_manifest(hol_dir, include_dirs, loads, loaded):
     """The manifest of a checkpoint of HOL Light in hol_dir, built with the
-    recipe (include_dirs, loads), whose loaded_files held loaded."""
-    hol_dir = os.path.abspath(hol_dir)
-    include_dirs = [os.path.abspath(os.path.join(hol_dir, d)) for d in include_dirs]
+    recipe (include_dirs, loads), whose loaded_files held loaded.
+
+    Directories are recorded with symbolic links resolved (realpath), as
+    staleness compares them. Relative include directories are relative to
+    hol_dir, the working directory of the checkpointed process."""
+    hol_dir = os.path.realpath(hol_dir)
+    include_dirs = [os.path.realpath(os.path.join(hol_dir, d)) for d in include_dirs]
     return {
         "version": MANIFEST_VERSION,
         "hol_dir": hol_dir,
@@ -156,27 +171,62 @@ def read_manifest(ckpt_dir):
         raise ValueError(f"unreadable manifest {path}: {exc}") from exc
     if not isinstance(manifest, dict) or manifest.get("version") != MANIFEST_VERSION:
         raise ValueError(f"unsupported manifest version in {path}")
+    if not _well_formed(manifest):
+        raise ValueError(f"malformed manifest {path}")
     return manifest
+
+
+def _is_str_list(value):
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def _well_formed(manifest):
+    """Whether manifest has every field that staleness reads, of the right
+    type."""
+    recipe = manifest.get("recipe")
+    build_products = manifest.get("build_products")
+    loaded_files = manifest.get("loaded_files")
+    return (
+        isinstance(manifest.get("hol_dir"), str)
+        and isinstance(recipe, dict)
+        and _is_str_list(recipe.get("include_dirs"))
+        and _is_str_list(recipe.get("loads"))
+        and isinstance(build_products, list)
+        and all(
+            isinstance(e, dict)
+            and isinstance(e.get("path"), str)
+            and isinstance(e.get("md5"), str)
+            for e in build_products
+        )
+        and isinstance(loaded_files, list)
+        and all(
+            isinstance(e, dict)
+            and isinstance(e.get("name"), str)
+            and isinstance(e.get("md5"), str)
+            and (e.get("path") is None or isinstance(e.get("path"), str))
+            for e in loaded_files
+        )
+    )
 
 
 def _changed(path, md5):
     """Why path no longer has the MD5 md5, or None if it still does."""
-    try:
-        current = md5_file(path)
-    except FileNotFoundError:
+    if not os.path.lexists(path):
         return f"{path} is missing"
-    except OSError as exc:
-        return f"{path} is unreadable: {exc}"
+    current = _try_md5(path)
+    if current is None:
+        return f"{path} is unreadable"
     if current != md5:
         return f"{path} changed after the checkpoint was made"
     return None
 
 
 def _normalize_recipe(recipe):
-    recipe = recipe or {"include_dirs": [], "loads": []}
+    """recipe with its include directories' symbolic links resolved, so that
+    a directory named through a link compares equal to its target."""
     return {
-        "include_dirs": [os.path.abspath(d) for d in recipe.get("include_dirs", [])],
-        "loads": list(recipe.get("loads", [])),
+        "include_dirs": [os.path.realpath(d) for d in recipe["include_dirs"]],
+        "loads": list(recipe["loads"]),
     }
 
 
@@ -211,7 +261,7 @@ def staleness(ckpt_dir, checkpoint_files, hol_dir, recipe):
     try:
         manifest = read_manifest(ckpt_dir)
     except ValueError as exc:
-        stale, reasons = _staleness_without_manifest(
+        _, reasons = _staleness_without_manifest(
             checkpoint_files, hol_dir,
             f"{exc}; only HOL Light build products were compared, by "
             "modification time",
@@ -226,20 +276,20 @@ def staleness(ckpt_dir, checkpoint_files, hol_dir, recipe):
         )
 
     reasons = []
-    if os.path.abspath(hol_dir) != manifest.get("hol_dir"):
+    if os.path.realpath(hol_dir) != os.path.realpath(manifest["hol_dir"]):
         reasons.append(
-            f"made with HOL Light directory {manifest.get('hol_dir')}, "
-            f"not {os.path.abspath(hol_dir)}"
+            f"made with HOL Light directory {manifest['hol_dir']}, "
+            f"not {os.path.realpath(hol_dir)}"
         )
     if recipe is not None and (
-        _normalize_recipe(recipe) != _normalize_recipe(manifest.get("recipe"))
+        _normalize_recipe(recipe) != _normalize_recipe(manifest["recipe"])
     ):
         reasons.append("the configured recipe differs from the one the "
                        "checkpoint was made with")
 
-    checks = [(e["path"], e["md5"]) for e in manifest.get("build_products", [])]
+    checks = [(e["path"], e["md5"]) for e in manifest["build_products"]]
     unresolved = []
-    for entry in manifest.get("loaded_files", []):
+    for entry in manifest["loaded_files"]:
         if entry["path"] is None:
             unresolved.append(entry["name"])
         else:

@@ -161,6 +161,33 @@ def test_unreadable_manifest_is_stale(tmp_path):
     assert "unreadable manifest" in reasons[-1]
 
 
+def test_symlinked_hol_and_include_dirs_are_the_same(tmp_path):
+    hol, ckpt, files = make_hol(tmp_path)
+    s2n = make_s2n(tmp_path)
+    (tmp_path / "hol-link").symlink_to(hol)
+    (tmp_path / "s2n-link").symlink_to(s2n)
+    loads = ['needs "arm/proofs/base.ml"']
+    # Built through the links, checked with the real paths, and vice versa.
+    write(ckpt, tmp_path / "hol-link", [str(tmp_path / "s2n-link")], loads,
+          [("base.ml", md5(b"arm"))])
+    real = {"include_dirs": [str(s2n)], "loads": loads}
+    linked = {"include_dirs": [str(tmp_path / "s2n-link")], "loads": loads}
+    assert cm.staleness(str(ckpt), files, str(hol), real) == (False, [])
+    write(ckpt, hol, [str(s2n)], loads, [("base.ml", md5(b"arm"))])
+    assert cm.staleness(
+        str(ckpt), files, str(tmp_path / "hol-link"), linked) == (False, [])
+
+
+def test_malformed_manifest_is_stale(tmp_path):
+    hol, ckpt, files = make_hol(tmp_path)
+    manifest = write(ckpt, hol, [], [], [("lib.ml", md5(b"lib.ml"))])
+    del manifest["loaded_files"][0]["md5"]
+    cm.write_manifest(str(ckpt), manifest)
+    stale, reasons = cm.staleness(str(ckpt), files, str(hol), None)
+    assert stale is True
+    assert "malformed manifest" in reasons[-1]
+
+
 def test_read_loaded_files(tmp_path):
     path = tmp_path / "loaded"
     path.write_text("0123abcd base.ml\nffff name with space.ml\n")

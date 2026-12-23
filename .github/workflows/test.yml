@@ -7,10 +7,19 @@ on:
   push:
     branches: [main]
 
+# A new push cancels the runs of the previous one.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The DMTCP release that checkpoints are built and restored with.
+  DMTCP_REF: "4.1.1"
+
 jobs:
   mcp-tests:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     name: MCP unit & smoke tests
     env:
       HOL_LIGHT_DIR: ${{ github.workspace }}/hol-light
@@ -25,14 +34,84 @@ jobs:
           repository: jrh13/hol-light
           path: hol-light
 
-      - name: Install opam & build HOL Light
+      # xdot is a system dependency of HOL Light's opam file that opam does not
+      # install by itself in a non-interactive run.
+      - name: Install opam
+        run: sudo apt-get update && sudo apt-get install -y opam xdot
+
+      # The opam switch is the slow part, so it is cached (as in
+      # hol-light-family/selfie). HOL Light itself is rebuilt every time.
+      #
+      # The key must change whenever the switch would come out different:
+      # - the compiler that HOL Light's Makefile creates the switch with (it
+      #   is not in the opam file),
+      # - HOL Light's opam file (the dependencies and their versions),
+      # - the week, so that the packages that opam resolves, and the system
+      #   libraries they are built against, are renewed at least weekly.
+      - name: Cache key of the opam switch
+        id: key
         working-directory: hol-light
         run: |
-          sudo apt update && sudo apt install -y opam xdot
-          opam init --disable-sandboxing
-          make switch
-          eval $(opam env)
-          make
+          compiler=$(sed -n '/^switch:/,/^$/p' Makefile | grep -o 'ocaml-base-compiler\.[0-9.]*' | head -n 1)
+          test -n "$compiler" || { echo "no compiler found for 'switch' in the Makefile"; exit 1; }
+          echo "compiler=${compiler#ocaml-base-compiler.}" >> "$GITHUB_OUTPUT"
+          echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache opam switch
+        id: opam-cache
+        uses: actions/cache@v6
+        with:
+          path: hol-light/_opam
+          key: opam-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.compiler }}-${{ steps.key.outputs.week }}-${{ hashFiles('hol-light/opam') }}
+
+      - name: Initialize opam
+        run: opam init -y --bare --disable-sandboxing
+
+      # The cache has the switch but not the system packages it needs (gmp,
+      # pcre2, ...), so let opam install those.
+      - name: Install system packages of the cached switch
+        if: steps.opam-cache.outputs.cache-hit == 'true'
+        working-directory: hol-light
+        run: opam install -y --deps-only --depext-only .
+
+      - name: Create opam switch (make switch)
+        if: steps.opam-cache.outputs.cache-hit != 'true'
+        working-directory: hol-light
+        run: make switch
+
+      # A check that the switch has the compiler the key says (a stale or wrong
+      # cache fails here, not silently).
+      - name: Show the OCaml and opam packages
+        working-directory: hol-light
+        run: |
+          opam exec -- ocamlc -version
+          opam list --columns=name,version
+          test "$(opam exec -- ocamlc -version)" = "${{ steps.key.outputs.compiler }}"
+
+      - name: Build HOL Light
+        working-directory: hol-light
+        run: opam exec -- make
+
+      - name: Cache DMTCP
+        id: dmtcp-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/dmtcp
+          key: dmtcp-${{ runner.os }}-${{ runner.arch }}-${{ env.DMTCP_REF }}
+
+      - name: Build DMTCP
+        if: steps.dmtcp-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$DMTCP_REF" https://github.com/dmtcp/dmtcp.git "$RUNNER_TEMP/dmtcp"
+          cd "$RUNNER_TEMP/dmtcp"
+          ./configure --prefix="$HOME/.local/dmtcp"
+          make -j"$(nproc)"
+          make install
+
+      - name: Put DMTCP on PATH
+        run: |
+          echo "$HOME/.local/dmtcp/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$HOME/.local/dmtcp/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -45,7 +124,26 @@ jobs:
           eval $(opam env --switch "$HOL_LIGHT_DIR/" --set-switch)
           uv run --python 3.11 pytest test_server.py test_restart.py test_hol_locate.py test_language_server.py test_checkpoint_manifest.py -v
 
+      # Builds a checkpoint with a recipe file and a nested needs, and checks
+      # its manifest and staleness against edits.
+      - name: Run checkpoint end-to-end test
+        env:
+          HOL_MCP_REQUIRE_E2E: "1"
+        run: |
+          eval $(opam env --switch "$HOL_LIGHT_DIR/" --set-switch)
+          dmtcp_launch --version | head -n 1
+          uv run --python 3.11 pytest test_checkpoint_e2e.py -v -rs
+
+      # The smoke tests then start HOL from this checkpoint, so restoring a
+      # checkpoint and hol_status on a fresh one are tested too.
+      - name: Build the base checkpoint
+        run: |
+          eval $(opam env --switch "$HOL_LIGHT_DIR/" --set-switch)
+          uv run --python 3.11 python make_checkpoint.py --name base
+
       - name: Run smoke tests
+        env:
+          HOL_MCP_EXPECT_CHECKPOINT: "1"
         run: |
           eval $(opam env --switch "$HOL_LIGHT_DIR/" --set-switch)
           uv run --python 3.11 python smoke_test.py

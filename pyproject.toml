@@ -13,7 +13,7 @@ dependencies = [
 [project.optional-dependencies]
 # The definition_source tool. hol-language-server needs Python 3.12+.
 language-server = [
-    "hol-language-server @ git+https://github.com/hol-light-family/hol-language-server@8a95da7bc90e2b84f273b0dcf366cb3215745cd1 ; python_version >= '3.12'",
+    "hol-language-server @ git+https://github.com/hol-light-family/hol-language-server@2cb5fabf85759a09ff023676ebac83b3c5e43f7a ; python_version >= '3.12'",
 ]
 
 [project.scripts]

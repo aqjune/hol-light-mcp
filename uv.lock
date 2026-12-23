@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.12'",
@@ -42,8 +42,8 @@ name = "cattrs"
 version = "26.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "attrs" },
-    { name = "typing-extensions" },
+    { name = "attrs", marker = "python_full_version >= '3.12'" },
+    { name = "typing-extensions", marker = "python_full_version >= '3.12'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/23/75/e72b839c3dc869c990b4842f3dba730bdcdf5215f68fc7955edf849a1792/cattrs-26.2.1.tar.gz", hash = "sha256:679132bfdc225c5ee40c024fc42519954767c387f950dc6751946c586bccdc6d", size = 525617, upload-time = "2026-09-26T20:53:21.114Z" }
 wheels = [
@@ -221,10 +221,10 @@ wheels = [
 [[package]]
 name = "hol-language-server"
 version = "0.1.0"
-source = { git = "https://github.com/hol-light-family/hol-language-server?rev=8a95da7bc90e2b84f273b0dcf366cb3215745cd1#8a95da7bc90e2b84f273b0dcf366cb3215745cd1" }
+source = { git = "https://github.com/hol-light-family/hol-language-server?rev=2cb5fabf85759a09ff023676ebac83b3c5e43f7a#2cb5fabf85759a09ff023676ebac83b3c5e43f7a" }
 dependencies = [
-    { name = "lsprotocol" },
-    { name = "pygls" },
+    { name = "lsprotocol", marker = "python_full_version >= '3.12'" },
+    { name = "pygls", marker = "python_full_version >= '3.12'" },
 ]
 
 [[package]]
@@ -247,7 +247,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "hol-language-server", marker = "python_full_version >= '3.12' and extra == 'language-server'", git = "https://github.com/hol-light-family/hol-language-server?rev=8a95da7bc90e2b84f273b0dcf366cb3215745cd1" },
+    { name = "hol-language-server", marker = "python_full_version >= '3.12' and extra == 'language-server'", git = "https://github.com/hol-light-family/hol-language-server?rev=2cb5fabf85759a09ff023676ebac83b3c5e43f7a" },
     { name = "mcp", specifier = ">=1.26.0" },
 ]
 provides-extras = ["language-server"]
@@ -342,8 +342,8 @@ name = "lsprotocol"
 version = "2025.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "attrs" },
-    { name = "cattrs" },
+    { name = "attrs", marker = "python_full_version >= '3.12'" },
+    { name = "cattrs", marker = "python_full_version >= '3.12'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/e9/26/67b84e6ec1402f0e6764ef3d2a0aaf9a79522cc1d37738f4e5bb0b21521a/lsprotocol-2025.0.0.tar.gz", hash = "sha256:e879da2b9301e82cfc3e60d805630487ac2f7ab17492f4f5ba5aaba94fe56c29", size = 74896, upload-time = "2025-06-17T21:30:18.156Z" }
 wheels = [
@@ -533,9 +533,9 @@ name = "pygls"
 version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "attrs" },
-    { name = "cattrs" },
-    { name = "lsprotocol" },
+    { name = "attrs", marker = "python_full_version >= '3.12'" },
+    { name = "cattrs", marker = "python_full_version >= '3.12'" },
+    { name = "lsprotocol", marker = "python_full_version >= '3.12'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/da/2e/7bbe061d175c0baddde8fc9edb908a4c31ba5d9165b8c68e3439c3a9f138/pygls-2.1.1.tar.gz", hash = "sha256:1da03ba9053201bb337dcdd8d121df70feb2a91e1a0dcc74de5da79755b1a201", size = 55091, upload-time = "2026-03-25T11:19:10.541Z" }
 wheels = [

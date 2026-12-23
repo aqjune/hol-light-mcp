@@ -22,8 +22,10 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
+import checkpoint_manifest
 import hol_locate
 
 HOL_DIR = None  # set in main() from --hol-dir / HOL_LIGHT_DIR
@@ -129,6 +131,38 @@ def send_and_wait(proc, code, error_msg):
     wait_for_line(proc, SENTINEL, error_msg, error_marker=ERROR_SENTINEL)
 
 
+def ocaml_string(s):
+    """Quote s as an OCaml string literal."""
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def write_loaded_files_code(path, qualified=True):
+    """OCaml expression writing HOL Light's loaded_files to path, one
+    "<hex MD5> <base name>" line per file. It only reads loaded_files.
+
+    loaded_files is Hol_loader.loaded_files in HOL Light since August 2024
+    (hol_loader.ml) and a toplevel value of hol.ml before."""
+    loaded_files = "Hol_loader.loaded_files" if qualified else "loaded_files"
+    return (
+        f"(let oc = open_out {ocaml_string(path)} in "
+        "List.iter (fun (name, digest) -> "
+        "output_string oc (Digest.to_hex digest ^ \" \" ^ name ^ \"\\n\")) "
+        f"!{loaded_files}; close_out oc)"
+    )
+
+
+def read_loaded_files(path):
+    """Parse the file written by write_loaded_files_code."""
+    loaded = []
+    with open(path) as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line:
+                md5, name = line.split(" ", 1)
+                loaded.append((name, md5))
+    return loaded
+
+
 def main():
     global HOL_DIR
     args = parse_args()
@@ -201,6 +235,22 @@ def main():
         send_and_wait(p, expr, f"HOL Light died while loading: {expr}")
         print("  done.", flush=True)
 
+    # Record what the checkpoint is built from, for the manifest. A type
+    # error (Hol_loader unbound in an older HOL Light) is reported by the
+    # toplevel without an exception, so the file is simply not written; then
+    # try the older name.
+    record_dir = tempfile.mkdtemp(prefix="hol-mcp-ckpt-")
+    loaded_list = os.path.join(record_dir, "loaded_files")
+    for qualified in (True, False):
+        send_and_wait(p, write_loaded_files_code(loaded_list, qualified),
+                      "HOL Light died while listing its loaded files")
+        if os.path.isfile(loaded_list):
+            break
+    if not os.path.isfile(loaded_list):
+        fatal("Could not read HOL Light's loaded_files")
+    loaded = read_loaded_files(loaded_list)
+    shutil.rmtree(record_dir, ignore_errors=True)
+
     print("Compacting GC...", flush=True)
     send_and_wait(p, "Gc.compact ()", "HOL Light died during Gc.compact")
     print("  done.", flush=True)
@@ -228,6 +278,15 @@ def main():
         ["dmtcp_command", "--port", str(port), "-k"],
         capture_output=True, text=True, env=env,
     )
+
+    manifest = checkpoint_manifest.build_manifest(
+        HOL_DIR, args.include_dirs, args.extra_loads, loaded,
+    )
+    checkpoint_manifest.write_manifest(ckpt_dir, manifest)
+    unresolved = [e["name"] for e in manifest["loaded_files"] if e["path"] is None]
+    print(f"Manifest: {len(manifest['loaded_files'])} loaded files"
+          + (f", not found: {', '.join(unresolved)}" if unresolved else ""),
+          flush=True)
 
     size_mb = sum(os.path.getsize(f) for f in files) / (1024 * 1024)
     print(f"Done. {ckpt_dir}/ ({size_mb:.0f}MB)", flush=True)

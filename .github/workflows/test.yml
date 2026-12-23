@@ -43,7 +43,7 @@ jobs:
       - name: Run unit tests
         run: |
           eval $(opam env --switch "$HOL_LIGHT_DIR/" --set-switch)
-          uv run --python 3.11 pytest test_server.py test_restart.py test_hol_locate.py test_language_server.py -v
+          uv run --python 3.11 pytest test_server.py test_restart.py test_hol_locate.py test_language_server.py test_checkpoint_manifest.py -v
 
       - name: Run smoke tests
         run: |

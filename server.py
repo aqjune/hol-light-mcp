@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 
+import checkpoint_manifest
 import hol_locate
 import language_server
 
@@ -1192,21 +1193,48 @@ async def hol_restart(
     return json.dumps(result)
 
 
+def _checkpoint_staleness():
+    """Return (stale, reasons) for the active checkpoint.
+
+    The checkpoint is stale if it was replaced on disk after this server
+    started HOL from it, or if a file it was built from (HOL Light build
+    products, HOL Light sources, files of the recipe's loads) changed or the
+    configured recipe differs; see checkpoint_manifest. stale is False when
+    HOL_DIR is unknown or there is no checkpoint to compare.
+    """
+    if HOL_DIR is None:
+        return False, []
+    replaced = (
+        _checkpoint_fingerprint is not None
+        and _fingerprint_checkpoint(CHECKPOINT_NAME) != _checkpoint_fingerprint
+    )
+    recipe = _runtime_config["checkpoint_recipes"].get(CHECKPOINT_NAME)
+    if recipe is None and CHECKPOINT_NAME == "base":
+        # The base checkpoint can be rebuilt without a recipe (see
+        # _hol_restart_sync); it has no include directories and loads.
+        recipe = {"include_dirs": [], "loads": []}
+    stale, reasons = checkpoint_manifest.staleness(
+        _checkpoint_dir(CHECKPOINT_NAME), _checkpoint_files(CHECKPOINT_NAME),
+        HOL_DIR, recipe,
+    )
+    if replaced:
+        reasons.insert(
+            0, "the checkpoint on disk was replaced after HOL was started from it"
+        )
+        stale = True
+    return stale, reasons
+
+
 @mcp.tool()
 def hol_status() -> str:
     """Check whether the HOL Light subprocess is alive.
 
     Returns JSON with process health, active and configured checkpoints,
-    startup mode, checkpoint fingerprint/staleness, and runtime limits.
+    startup mode, checkpoint fingerprint, whether the checkpoint is stale
+    (with the reasons), and runtime limits.
     """
     alive = _proc is not None and _proc.poll() is None
-    current_fingerprint = (
-        _fingerprint_checkpoint(CHECKPOINT_NAME) if HOL_DIR is not None else None
-    )
-    checkpoint_stale = (
-        _checkpoint_fingerprint is not None
-        and current_fingerprint != _checkpoint_fingerprint
-    )
+    checkpoint_stale, checkpoint_stale_reasons = _checkpoint_staleness()
     return json.dumps({
         "alive": alive,
         "pid": _proc.pid if alive else None,
@@ -1223,6 +1251,7 @@ def hol_status() -> str:
         "checkpoint_error": _checkpoint_error,
         "checkpoint_fingerprint": _checkpoint_fingerprint,
         "checkpoint_stale": checkpoint_stale,
+        "checkpoint_stale_reasons": checkpoint_stale_reasons,
         "restart_required": _restart_required,
         "restart_error": _restart_error,
         "language_server": _language_server.status() if _language_server else None,

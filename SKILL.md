@@ -22,7 +22,7 @@ HOL Light is a classical higher-order logic theorem prover. The law of excluded 
 5. **apply_tactics** — apply multiple tactics in one round-trip (faster for straightforward sequences)
 6. **backtrack** — undo if a tactic made things worse
 7. Repeat 2–6 until proved
-8. **hol_status** — check if HOL Light is alive (useful for debugging)
+8. **hol_status** — check if HOL Light is alive (useful for debugging). `checkpoint_stale: true` means the checkpoint no longer matches the files it was built from; `checkpoint_stale_reasons` says which, and `hol_restart(rebuild_hol_and_checkpoint=true)` rebuilds it
 9. **hol_restart** — restart HOL Light if it has died or is in a bad state; pass `checkpoint=` to switch checkpoint for one restart, or `rebuild_hol_and_checkpoint=true` to rebuild HOL Light and its checkpoint from source (a multi-minute operation)
 
 Always read the goal state carefully before choosing a tactic. The structured JSON tells you exactly what hypotheses you have and what you need to show.

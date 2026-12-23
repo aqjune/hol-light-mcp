@@ -104,6 +104,16 @@ python3 make_checkpoint.py --name s2n -I /path/to/s2n-bignum 'needs "arm/proofs/
 
 Checkpoints are written to `$HOL_LIGHT_DIR/hol-<name>.ckpt/`.
 
+Each checkpoint directory also gets `hol-mcp-manifest.json`, a record of what
+the checkpoint was built from. It holds the MD5 of the HOL Light build products
+(`ocaml-hol`, `hol.ml`, the `.cmo`/`.cma` files), the MD5 of every file in HOL
+Light's `loaded_files` (the core sources and everything the extra loads loaded,
+including nested `needs`), and the recipe (`-I` directories and loads).
+`loaded_files` records only base names, so each file is located by name and MD5
+under the HOL Light and include directories. This is a heuristic: if several
+files have the same name and contents, the shallowest one is recorded. Files
+loaded with `#use` are not in `loaded_files` and are not recorded.
+
 ## Configuration
 
 By default, the server loads `hol-mcp.toml` from the current directory, falling back to the one in this repo. To use a different config, pass `--config /absolute/path/to/hol-mcp.toml` or set `HOL_MCP_CONFIG`.
@@ -144,8 +154,13 @@ available but stops HOL and rejects proof work until the build is fixed and
 The restart response reports the active and configured checkpoints, process
 IDs, startup mode, changed config values, and failure diagnostics. Use
 `hol_status` to inspect the active checkpoint, its captured file fingerprint,
-whether its files have changed since startup, and whether a rebuild is
-required.
+and whether a rebuild is required. `checkpoint_stale` is true when the
+checkpoint no longer matches what it was built from: a file recorded in its
+manifest changed (by MD5) or is missing, the configured recipe differs from the
+one it was built with, or the checkpoint files were replaced after HOL was
+started from them. `checkpoint_stale_reasons` lists why, and also notes what
+could not be checked. A checkpoint made before manifests existed is compared
+only with the HOL Light build products, by modification time.
 
 ## Language Server (optional)
 

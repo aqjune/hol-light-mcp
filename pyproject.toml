@@ -20,7 +20,7 @@ language-server = [
 hol-light-mcp = "server:main"
 
 [tool.setuptools]
-py-modules = ["server", "hol_locate", "language_server"]
+py-modules = ["server", "checkpoint_manifest", "hol_locate", "language_server"]
 
 [dependency-groups]
 dev = [

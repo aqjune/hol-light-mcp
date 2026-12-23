@@ -20,6 +20,11 @@ passed = 0
 failed = 0
 
 
+# Set to 1 when a checkpoint was just built for the configured checkpoint
+# name (CI does).
+EXPECT_CHECKPOINT = os.environ.get("HOL_MCP_EXPECT_CHECKPOINT") == "1"
+
+
 def check(name, condition, detail=""):
     global passed, failed
     if condition:
@@ -118,6 +123,15 @@ async def main():
             check("hol_status: alive", status["alive"] is True, str(status))
             check("hol_status: has pid", isinstance(status["pid"], int), str(status))
             check("hol_status: has max_output_chars", isinstance(status["max_output_chars"], int), str(status))
+            check("hol_status: has checkpoint_stale_reasons", isinstance(status["checkpoint_stale_reasons"], list), str(status))
+            # Set when a checkpoint was just built for the configured
+            # checkpoint name (CI does): HOL must start from it, and it must
+            # match the files it was built from.
+            if EXPECT_CHECKPOINT:
+                check("hol_status: started from checkpoint", status["startup_mode"] == "checkpoint", str(status))
+                check("hol_status: checkpoint not stale",
+                      status["checkpoint_stale"] is False and status["checkpoint_stale_reasons"] == [],
+                      str(status))
 
             # hol_help
             r = await session.call_tool("hol_help", {})

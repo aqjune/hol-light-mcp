@@ -171,14 +171,32 @@ it answers while HOL is starting or down. It is off by default.
 - Install it with `uv sync --extra language-server`. It needs Python 3.12+.
 - Enable it with `--enable-language-server`, or `enabled = true` under
   `[language_server]` in `hol-mcp.toml` (other keys: see that file).
-- Set the project to index with `--language-server-workspace /path/to/project`,
-  or `workspace` under `[language_server]`.
-  - Without one, only the core HOL Light files are indexed.
-  - It is not the current directory: clients often start the server in the
-    hol-light-mcp checkout.
+- The project indexed besides HOL Light (the workspace) is, in this order:
+  1. `--language-server-workspace /path/to/project`;
+  2. `workspace` under `[language_server]`;
+  3. the `workspace` argument of `definition_source`;
+  4. the first local directory among the MCP client's
+     [roots](https://modelcontextprotocol.io/specification/latest/client/roots).
+     Claude Code gives the directory it runs in, so started in an s2n-bignum
+     checkout, the server indexes that checkout with no flag. The roots are read
+     when the client first lists or calls tools, and again when the client
+     reports that they changed (then the new workspace is indexed, and the
+     indexing of the old one stops). A root that is, contains or lies inside
+     the HOL Light directory is skipped, as HOL Light is indexed anyway.
+  - Without any, only the core HOL Light files are indexed.
+  - It is not the server's current directory: clients often start the server
+    in the hol-light-mcp checkout (`uv run --directory`).
+  - `hol_status` shows it under `language_server`: `workspace`,
+    `workspace_source` (which of the above), `client_roots` and
+    `skipped_roots`.
+  - The `workspace` argument must be an absolute path. Started in a
+    subdirectory of a project, the client gives that subdirectory as its root,
+    and `needs` paths relative to the project root are not found: pass the
+    project root as the `workspace` argument.
 - `needs` paths are searched in the loading file's directory, HOL Light, the
   workspace, then `$HOLLIGHT_LOAD_PATH` (or `load_path` in the config).
-- Indexing runs in the background at startup.
+- Indexing runs in the background: at startup for a workspace from the flag
+  or the config, else once the client's roots are known.
   - A call made before it finishes waits up to 20 seconds, then reports that
     indexing is still running.
   - `hol_status` reports its progress and any error under `language_server`.
@@ -188,15 +206,18 @@ it answers while HOL is starting or down. It is off by default.
   server: the tool and `hol_status` report it.
 - The settings are read once at startup; `hol_restart` does not reload them.
 
-To use it from a client, add `--extra language-server` and the flags to the
-`args` of the [client configuration](#client-configuration). For example, for
-s2n-bignum:
+To use it from a client, add `--extra language-server` and
+`--enable-language-server` to the `args` of the
+[client configuration](#client-configuration):
 
 ```json
 "args": ["run", "--extra", "language-server", "--directory", "/path/to/hol-light-mcp",
-         "hol-light-mcp", "--enable-language-server",
-         "--language-server-workspace", "/path/to/s2n-bignum"]
+         "hol-light-mcp", "--enable-language-server"]
 ```
+
+With a client that gives roots, such as Claude Code, this indexes the project
+the client runs in. To always index one project, whatever the client's
+directory, add `"--language-server-workspace", "/path/to/s2n-bignum"`.
 
 Indexing a project the size of s2n-bignum can take half a minute or more.
 A call made sooner reports that indexing is still running; try it again.

@@ -190,11 +190,14 @@ class _Index:
         # hol-language-server has no way to stop indexing, but it indexes
         # file by file through these two methods: checking between files lets
         # a replaced index stop early instead of competing with the new one.
+        # Only the indexing thread stops: a lookup also calls service.index
+        # (in _fresh_symbols), and one still running in a replaced index must
+        # finish.
         for owner, method in ((self.service, "index"), (self.service.database, "index_file")):
             original = getattr(owner, method)
 
             def checked(*args, _original=original, **kwargs):
-                if self._cancelled:
+                if self._cancelled and threading.current_thread() is self._thread:
                     raise _Cancelled()
                 return _original(*args, **kwargs)
 

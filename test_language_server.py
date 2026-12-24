@@ -573,6 +573,18 @@ def test_a_replaced_index_stops(hol, tmp_path):
     assert old.error() == "Indexing was stopped: the workspace changed."
 
 
+@needs_extra
+def test_a_lookup_in_a_replaced_index_still_works(hol, project, tree):
+    _, ls = start(hol, ls_config(None))
+    ls.use_client_roots([project])
+    old = ls._index
+    old._thread.join(30)
+    ls.use_client_roots([tree["extra"]])
+    # As a lookup that took the old index just before the roots changed.
+    [helper] = json.loads(old.definition_source("HELPER_TAC"))["definitions"]
+    assert helper["file"] == os.path.join(project, "tactics.ml")
+
+
 def test_one_deadline_for_roots_and_index(monkeypatch):
     monkeypatch.setattr(language_server, "WAIT_SECONDS", 0.4)
     ls = language_server.LanguageServer(None, ls_config(None))

@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import sys
+import threading
 import time
 
 import pytest
@@ -195,7 +196,7 @@ def test_missing_extra_is_reported(monkeypatch, tmp_path):
     with pytest.raises(Exception, match="uv sync --extra language-server"):
         call(server, name="X")
     assert ls.status() == {"workspace": str(tmp_path), "workspace_source": "hol-mcp.toml",
-                           "client_roots": None, "indexing": False,
+                           "client_roots": None, "skipped_roots": [], "indexing": False,
                            "error": language_server.INSTALL_HINT}
 
 
@@ -506,6 +507,9 @@ def test_workspace_argument(hol, project, tree):
     assert ls.status()["workspace"] == project
     with pytest.raises(Exception, match="not a directory"):
         call(server, name="HELPER_TAC", workspace=os.path.join(project, "nope"))
+    # Relative to the server's directory, not the client's: rejected.
+    with pytest.raises(Exception, match="must be an absolute path"):
+        call(server, name="HELPER_TAC", workspace=".")
 
 
 @needs_extra
@@ -521,3 +525,70 @@ def test_root_paths_keep_local_directories(tmp_path):
              types.Root(uri="file://elsewhere/x"),
              types.Root(uri=(tmp_path / "missing").as_uri())]
     assert language_server._root_paths(roots) == [str(tmp_path)]
+
+
+@needs_extra
+def test_roots_overlapping_hol_light_are_skipped(hol, project, tree):
+    """A root that is, contains or lies inside the HOL Light directory."""
+    parent = os.path.dirname(hol)  # contains both hol and project
+    inside = os.path.join(hol, "sub")
+    os.makedirs(inside, exist_ok=True)
+    _, ls = start(hol, ls_config(None))
+    ls.use_client_roots([hol, parent, inside, project])
+    assert ls.status()["workspace"] == project
+    assert [r["path"] for r in ls.status()["skipped_roots"]] == [hol, parent, inside]
+    ls.use_client_roots([hol])
+    assert ls.status()["workspace"] is None
+    assert ls.status()["workspace_source"] is None
+
+
+@needs_extra
+def test_not_found_names_the_workspace(hol, project):
+    server, ls = start(hol, ls_config(None))
+    ls.use_client_roots([os.path.join(project, "lib")])
+    with pytest.raises(Exception, match=r"The workspace is .*lib \(client roots\)"):
+        call(server, name="HELPER_TAC")
+
+
+@needs_extra
+def test_roots_do_not_replace_the_argument(hol, project, tree):
+    _, ls = start(hol, ls_config(None))
+    ls.use_argument(project)
+    # What use_client_roots does, as if it raced with the argument.
+    assert ls._use(tree["extra"], language_server.FROM_ROOTS,
+                   replaces={None, language_server.FROM_ROOTS}) is False
+    assert ls.status()["workspace"] == project
+
+
+@needs_extra
+def test_a_replaced_index_stops(hol, tmp_path):
+    big = tmp_path / "big"
+    write_tree(big, {f"f{i:04}.ml": f"let T{i} = ALL_TAC;;\n" for i in range(2000)})
+    _, ls = start(hol, ls_config(None))
+    ls.use_client_roots([str(big)])
+    old = ls._index
+    ls.use_client_roots([str(tmp_path)])
+    old._thread.join(30)
+    assert not old._thread.is_alive()
+    assert old.error() == "Indexing was stopped: the workspace changed."
+
+
+def test_one_deadline_for_roots_and_index(monkeypatch):
+    monkeypatch.setattr(language_server, "WAIT_SECONDS", 0.4)
+    ls = language_server.LanguageServer(None, ls_config(None))
+
+    class SlowIndex:
+        def definition_source(self, name, file, max_chars, timeout):
+            time.sleep(timeout)
+            raise RuntimeError(language_server.STILL_INDEXING)
+
+    def decide_late():
+        time.sleep(0.3)
+        ls._index = SlowIndex()
+        ls._decided.set()
+
+    threading.Thread(target=decide_late).start()
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="still indexing"):
+        ls.definition_source("X")
+    assert time.monotonic() - started < 0.6

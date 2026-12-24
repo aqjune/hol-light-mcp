@@ -180,12 +180,19 @@ it answers while HOL is starting or down. It is off by default.
      Claude Code gives the directory it runs in, so started in an s2n-bignum
      checkout, the server indexes that checkout with no flag. The roots are read
      when the client first lists or calls tools, and again when the client
-     reports that they changed (then the new workspace is indexed).
+     reports that they changed (then the new workspace is indexed, and the
+     indexing of the old one stops). A root that is, contains or lies inside
+     the HOL Light directory is skipped, as HOL Light is indexed anyway.
   - Without any, only the core HOL Light files are indexed.
   - It is not the server's current directory: clients often start the server
     in the hol-light-mcp checkout (`uv run --directory`).
   - `hol_status` shows it under `language_server`: `workspace`,
-    `workspace_source` (which of the above) and `client_roots`.
+    `workspace_source` (which of the above), `client_roots` and
+    `skipped_roots`.
+  - The `workspace` argument must be an absolute path. Started in a
+    subdirectory of a project, the client gives that subdirectory as its root,
+    and `needs` paths relative to the project root are not found: pass the
+    project root as the `workspace` argument.
 - `needs` paths are searched in the loading file's directory, HOL Light, the
   workspace, then `$HOLLIGHT_LOAD_PATH` (or `load_path` in the config).
 - Indexing runs in the background: at startup for a workspace from the flag

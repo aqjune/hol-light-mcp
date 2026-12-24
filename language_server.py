@@ -17,7 +17,10 @@ The workspace (the project indexed besides HOL Light) is, in this order:
 passed as definition_source's workspace argument; else the first directory
 among the MCP client's roots (Claude Code gives the directory it runs in),
 read when the client first lists or calls tools and again when it reports
-that its roots changed. Without any, only HOL Light is indexed.
+that its roots changed. A root that is, contains or lies inside the HOL Light
+directory is skipped: HOL Light is indexed anyway, and indexing its whole
+tree again is slow and finds generated files. Without any, only HOL Light is
+indexed.
 """
 
 import asyncio
@@ -25,6 +28,7 @@ import json
 import logging
 import os
 import threading
+import time
 import urllib.parse
 from typing import Annotated
 
@@ -122,6 +126,10 @@ def language_server_config(config, config_path, enable_flag=False, workspace_fla
     }
 
 
+class _Cancelled(Exception):
+    """Raised inside a replaced index's thread to stop it."""
+
+
 class _Index:
     """The index of HOL Light and one workspace (or none), built in a
     background thread so the server starts at once.
@@ -130,8 +138,9 @@ class _Index:
     directory, a bad workspace or setting) does not stop the MCP server: the
     tool and hol_status report it."""
 
-    def __init__(self, hol_dir, ls_config, workspace, hol_dir_error=None):
+    def __init__(self, hol_dir, ls_config, workspace, hol_dir_error=None, workspace_source=None):
         self.workspace = workspace
+        self.workspace_source = workspace_source
         self.settings = None
         self.service = None
         self._lock = threading.Lock()
@@ -177,11 +186,28 @@ class _Index:
             raise ValueError(f"Invalid [language_server] settings: {exc}") from exc
         self.service = core_service.HolLanguageService(self.settings)
         self._resolve_path = core_service.resolve_path
+        self._cancelled = False
+        # hol-language-server has no way to stop indexing, but it indexes
+        # file by file through these two methods: checking between files lets
+        # a replaced index stop early instead of competing with the new one.
+        for owner, method in ((self.service, "index"), (self.service.database, "index_file")):
+            original = getattr(owner, method)
+
+            def checked(*args, _original=original, **kwargs):
+                if self._cancelled:
+                    raise _Cancelled()
+                return _original(*args, **kwargs)
+
+            setattr(owner, method, checked)
 
     def _fail(self, message):
         logger.error("Language server unavailable: %s", message)
         self._error = message
         self._ready.set()
+
+    def cancel(self):
+        """Stop indexing at the next file: this index has been replaced."""
+        self._cancelled = True
 
     def start(self):
         if self._ready.is_set() or self._thread is not None:
@@ -199,6 +225,8 @@ class _Index:
                     if unresolved:
                         logger.warning("Loads not found in the workspace: %s",
                                        ", ".join(sorted({dep.name for dep in unresolved})))
+        except _Cancelled:
+            self._error = "Indexing was stopped: the workspace changed."
         except Exception as exc:
             logger.error("Language server indexing failed: %s", exc)
             self._error = f"Indexing failed: {exc}"
@@ -211,8 +239,8 @@ class _Index:
     def error(self):
         return self._error
 
-    def definition_source(self, name, file=None, max_chars=None):
-        if not self._ready.wait(WAIT_SECONDS):
+    def definition_source(self, name, file=None, max_chars=None, timeout=WAIT_SECONDS):
+        if not self._ready.wait(timeout):
             raise RuntimeError(STILL_INDEXING)
         if self._error:
             raise RuntimeError(f"Language server unavailable: {self._error}")
@@ -264,7 +292,9 @@ class _Index:
                 + (f" in {file} or its dependencies" if file else "")
                 + ". Try the qualified name (Module.name)."
                 + (f" Loads that could not be found: {', '.join(unresolved)}." if unresolved else "")
-                + ("" if workspace else " " + NO_WORKSPACE_HINT)
+                + (f" The workspace is {workspace} ({self.workspace_source}); if the "
+                   "definition is in a project above it, pass that project's root as "
+                   "the workspace argument." if workspace else " " + NO_WORKSPACE_HINT)
             )
         definitions = []
         seen = set()
@@ -332,8 +362,15 @@ def _root_paths(roots):
             continue
         path = urllib.parse.unquote(uri.path)
         if os.path.isdir(path):
-            paths.append(os.path.abspath(path))
+            paths.append(os.path.realpath(path))
     return paths
+
+
+def _overlaps(path, hol_dir):
+    """Whether path is, contains or lies inside hol_dir (both real paths)."""
+    def inside(a, b):
+        return a == b or a.startswith(b.rstrip(os.sep) + os.sep)
+    return inside(path, hol_dir) or inside(hol_dir, path)
 
 
 class LanguageServer:
@@ -350,6 +387,7 @@ class LanguageServer:
 
     def __init__(self, hol_dir, ls_config, hol_dir_error=None):
         self._hol_dir = hol_dir
+        self._hol_dir_real = os.path.realpath(hol_dir) if hol_dir else None
         self._hol_dir_error = hol_dir_error
         self._config = ls_config
         self._state_lock = threading.Lock()
@@ -361,6 +399,8 @@ class LanguageServer:
             self.workspace_source = FROM_CONFIG
         # The client's roots, as local directories; None until known.
         self.client_roots = None
+        # Roots not used as the workspace, with why.
+        self.skipped_roots = []
         self._session = None
         self._tasks = set()
 
@@ -370,22 +410,34 @@ class LanguageServer:
         """Index a workspace from the flag or hol-mcp.toml now. Without one,
         indexing starts when the client's roots are known."""
         if self.workspace_source is not None:
-            self._use(self.workspace, self.workspace_source)
+            self._use(self.workspace, self.workspace_source,
+                      replaces={None, FROM_FLAG, FROM_CONFIG})
 
-    def _use(self, workspace, source):
-        """Make workspace (None: none) the indexed one, unless it already is."""
+    def _use(self, workspace, source, replaces):
+        """Make workspace (None: none) the indexed one, unless it already is,
+        if the current workspace came from one of the sources in replaces.
+        Returns whether it did. The check is made under the lock, so roots
+        arriving at the same time as a workspace argument cannot overwrite
+        it."""
         with self._state_lock:
+            if self.workspace_source not in replaces:
+                return False
             if (self._index is not None and self._index.workspace == workspace
                     and self._decided.is_set()):
                 self.workspace_source = source
-                return
-            index = _Index(self._hol_dir, self._config, workspace, self._hol_dir_error)
+                self._index.workspace_source = source
+                return True
+            index = _Index(self._hol_dir, self._config, workspace, self._hol_dir_error,
+                           workspace_source=source)
             index.start()
+            if self._index is not None:
+                self._index.cancel()
             self._index = index
             self.workspace = workspace
             self.workspace_source = source
             self._decided.set()
         logger.info("Language server workspace: %s (%s)", workspace, source)
+        return True
 
     def _explicit(self):
         return self.workspace_source in (FROM_FLAG, FROM_CONFIG, FROM_ARGUMENT)
@@ -395,25 +447,36 @@ class LanguageServer:
         answer). The first becomes the workspace, unless one was set
         explicitly."""
         self.client_roots = paths
-        if self._explicit():
-            return
-        if paths:
-            self._use(paths[0], FROM_ROOTS)
+        usable = []
+        skipped = []
+        for path in paths or []:
+            if self._hol_dir_real and _overlaps(path, self._hol_dir_real):
+                skipped.append({"path": path, "reason": "is, contains or lies inside "
+                                "the HOL Light directory, which is indexed anyway"})
+            else:
+                usable.append(path)
+        self.skipped_roots = skipped
+        if usable:
+            self._use(usable[0], FROM_ROOTS, replaces={None, FROM_ROOTS})
         else:
-            self._use(None, None)
+            self._use(None, None, replaces={None, FROM_ROOTS})
 
     def use_argument(self, workspace):
         """The workspace argument of definition_source."""
-        workspace = os.path.abspath(os.path.expanduser(workspace))
+        workspace = os.path.expanduser(workspace)
+        if not os.path.isabs(workspace):
+            # Relative to the server's directory, which is not the client's:
+            # under uv run --directory, it is the hol-light-mcp checkout.
+            raise ValueError(f"The workspace must be an absolute path, not {workspace}")
+        workspace = os.path.abspath(workspace)
         if not os.path.isdir(workspace):
             raise ValueError(f"The workspace {workspace} is not a directory")
-        if self.workspace_source in (FROM_FLAG, FROM_CONFIG):
+        if not self._use(workspace, FROM_ARGUMENT,
+                         replaces={None, FROM_ROOTS, FROM_ARGUMENT}):
             if workspace != self.workspace:
                 raise ValueError(
                     f"The workspace is {self.workspace}, set by {self.workspace_source}; "
                     "it cannot be changed by the workspace argument.")
-            return
-        self._use(workspace, FROM_ARGUMENT)
 
     async def read_client_roots(self, session):
         """Ask the client for its roots and use them."""
@@ -463,6 +526,7 @@ class LanguageServer:
             "workspace": self.workspace,
             "workspace_source": self.workspace_source,
             "client_roots": self.client_roots,
+            "skipped_roots": self.skipped_roots,
             "indexing": index is None or index.indexing(),
             "error": index.error() if index is not None else None,
         }
@@ -470,9 +534,12 @@ class LanguageServer:
     def definition_source(self, name, file=None, max_chars=None, workspace=None):
         if workspace is not None:
             self.use_argument(workspace)
+        # One deadline for both waits: the client's roots, then the index.
+        deadline = time.monotonic() + WAIT_SECONDS
         if not self._decided.wait(WAIT_SECONDS):
             raise RuntimeError(STILL_INDEXING)
-        return self._index.definition_source(name, file, max_chars)
+        return self._index.definition_source(
+            name, file, max_chars, timeout=max(0.0, deadline - time.monotonic()))
 
 
 DESCRIPTION = " ".join([
